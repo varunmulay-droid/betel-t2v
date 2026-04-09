@@ -1,0 +1,43 @@
+# WAN 2.1 StyleTuner — Python Dependencies
+# ─────────────────────────────────────────
+
+# Core ML (PyTorch installed separately via CUDA wheel)
+transformers>=4.40.0
+diffusers>=0.28.0
+peft>=0.10.0
+accelerate>=0.30.0
+
+# Memory optimization
+bitsandbytes>=0.43.0
+xformers
+
+# HuggingFace Hub with XET storage
+huggingface_hub[hf_xet]>=0.22.0
+
+# Gradio
+gradio>=4.40.0
+
+# Video processing
+imageio>=2.34.0
+imageio-ffmpeg
+decord
+av
+Pillow>=10.0
+
+# Math & arrays
+numpy>=1.24
+einops
+scipy
+
+# Utilities
+lion-pytorch
+tqdm
+psutil
+pyyaml
+requests
+
+# Optional: Flash Attention (install separately if not available via pip)
+# flash-attn>=2.5.0
+
+# Optional: wandb for experiment tracking
+# wandb

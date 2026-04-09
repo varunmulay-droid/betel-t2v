@@ -1,0 +1,110 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WAN 2.1 StyleTuner — HuggingFace Spaces Docker Compose
+# Supports: HF Spaces (Docker SDK), local dev, GPU server
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── Gradio App (primary service) ──────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        CUDA_VERSION: "12.1.0"
+        PYTHON_VERSION: "3.11"
+    image: wan21-styletuner:latest
+    container_name: wan21_app
+    restart: unless-stopped
+    ports:
+      - "7860:7860"
+    environment:
+      - HF_TOKEN=${HF_TOKEN}
+      - GH_TOKEN=${GH_TOKEN}
+      - GRADIO_SERVER_NAME=0.0.0.0
+      - GRADIO_SERVER_PORT=7860
+      - PYTHONUNBUFFERED=1
+      - TORCH_HOME=/app/cache/torch
+      - HF_HOME=/app/cache/huggingface
+    volumes:
+      - app_data:/app/dataset
+      - app_models:/app/models
+      - app_outputs:/app/outputs
+      - app_logs:/app/logs
+      - ./configs:/app/configs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7860/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - wan21net
+    command: ["python", "app.py"]
+
+  # ── Training Worker (optional — scale independently) ────────────────────────
+  trainer:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: wan21-styletuner:latest
+    container_name: wan21_trainer
+    restart: "no"
+    environment:
+      - HF_TOKEN=${HF_TOKEN}
+      - PYTHONUNBUFFERED=1
+      - TORCH_HOME=/app/cache/torch
+      - HF_HOME=/app/cache/huggingface
+    volumes:
+      - app_data:/app/dataset
+      - app_models:/app/models
+      - app_outputs:/app/outputs
+      - app_logs:/app/logs
+      - ./configs:/app/configs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    depends_on:
+      - app
+    networks:
+      - wan21net
+    profiles:
+      - training
+    command: ["python", "src/train_wan21.py", "--config", "configs/training_config.json"]
+
+  # ── Log Viewer (optional TailwindCSS log UI) ─────────────────────────────
+  logviewer:
+    image: amir20/dozzle:latest
+    container_name: wan21_logs
+    restart: unless-stopped
+    ports:
+      - "9999:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - wan21net
+    profiles:
+      - monitoring
+
+volumes:
+  app_data:   { driver: local }
+  app_models: { driver: local }
+  app_outputs: { driver: local }
+  app_logs:   { driver: local }
+
+networks:
+  wan21net:
+    driver: bridge

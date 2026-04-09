@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Virtual env
+.venv/
+venv/
+env/
+
+# Models (too large for git — use HF Hub)
+models/
+*.safetensors
+*.bin
+*.gguf
+*.ckpt
+
+# Dataset / outputs (user-specific)
+dataset/clips/
+outputs/
+generated/
+
+# Logs
+logs/
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Docker
+.dockerignore
+
+# Secrets (never commit)
+.env
+*.pem
+*token*
+
+# Pytest
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Cache
+cache/
+*.cache
