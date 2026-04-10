@@ -174,7 +174,7 @@ class EnvironmentDetector:
 class HFManager:
     """Manages Hugging Face model download, upload, and XET storage."""
 
-    HF_TOKEN = os.environ.get("HF_TOKEN", "os.environ.get("HF_TOKEN", "")")
+    HF_TOKEN = os.environ.get("HF_TOKEN", "")
     MODEL_ID = "Wan-AI/Wan2.1-T2V-1.3B"
 
     def __init__(self):
@@ -242,7 +242,7 @@ class HFManager:
 class GitHubManager:
     """Handles version control via GitHub."""
 
-    GH_TOKEN = "os.environ.get("GH_TOKEN", "")"
+    GH_TOKEN = os.environ.get("GH_TOKEN", "")
 
     def __init__(self, repo_url: Optional[str] = None):
         self.repo_url = repo_url
