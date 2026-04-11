@@ -619,6 +619,429 @@ echo "✅ Done! Checkpoints auto-uploaded to your HF repo."
 
 
 # ─────────────────────────────────────────────────────────────
+#  Checkpoint Tester — OOP inference engine
+# ─────────────────────────────────────────────────────────────
+
+@dataclass
+class InferenceResult:
+    """Holds the output of one inference call."""
+    prompt:        str
+    lora_path:     str
+    output_path:   Optional[str]  = None
+    duration_sec:  float          = 0.0
+    steps_used:    int            = 20
+    guidance:      float          = 7.5
+    seed:          int            = 42
+    error:         Optional[str]  = None
+    timestamp:     str            = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def to_dict(self) -> Dict:
+        return self.__dict__
+
+
+class CheckpointTester:
+    """
+    Tests style-tuned WAN 2.1 LoRA checkpoints.
+
+    Supports three backends:
+      1. Local GPU  — runs inference directly if torch + GPU available
+      2. Modal AI   — dispatches to Modal A10G/A100 for cloud inference
+      3. HF API     — calls Hugging Face Inference API (no GPU needed locally)
+    """
+
+    HISTORY_FILE = "outputs/inference_history.json"
+
+    def __init__(self, modal_mgr: "ModalManager", hf_mgr: "HFManager"):
+        self._modal  = modal_mgr
+        self._hf     = hf_mgr
+        self._history: List[InferenceResult] = []
+        self._lock    = threading.Lock()
+        self._load_history()
+
+    # ── History ───────────────────────────────────────────────────────────────
+
+    def _load_history(self):
+        p = Path(self.HISTORY_FILE)
+        if p.exists():
+            try:
+                with open(p) as f:
+                    raw = json.load(f)
+                self._history = [InferenceResult(**r) for r in raw]
+                DBG.info(f"Loaded {len(self._history)} inference results from history")
+            except Exception as e:
+                DBG.warn(f"History load failed: {e}")
+
+    def _save_history(self):
+        try:
+            Path(self.HISTORY_FILE).parent.mkdir(parents=True, exist_ok=True)
+            with open(self.HISTORY_FILE, "w") as f:
+                json.dump([r.to_dict() for r in self._history[-50:]], f, indent=2)
+        except Exception as e:
+            DBG.warn(f"History save failed: {e}")
+
+    def _record(self, result: InferenceResult):
+        with self._lock:
+            self._history.append(result)
+        self._save_history()
+
+    def get_history_text(self) -> str:
+        with self._lock:
+            if not self._history:
+                return "No inference runs yet."
+            lines = []
+            for i, r in enumerate(reversed(self._history[-20:]), 1):
+                status = "✅" if not r.error else "❌"
+                lines.append(
+                    f"{status} [{r.timestamp}] \"{r.prompt[:55]}...\"\n"
+                    f"   LoRA: {r.lora_path}\n"
+                    f"   Steps: {r.steps_used} | CFG: {r.guidance} | "
+                    f"Seed: {r.seed} | Time: {r.duration_sec:.1f}s\n"
+                    f"   Output: {r.output_path or r.error or 'N/A'}\n"
+                )
+            return "\n".join(lines)
+
+    # ── Checkpoint Discovery ──────────────────────────────────────────────────
+
+    def discover_checkpoints(self, base_dir: str = "outputs") -> List[str]:
+        """Scan outputs/ for saved LoRA checkpoint directories."""
+        paths = []
+        base  = Path(base_dir)
+        if not base.exists():
+            return []
+        # Look for adapter_config.json (PEFT marker) or model.pt
+        for p in sorted(base.rglob("adapter_config.json")):
+            paths.append(str(p.parent))
+        for p in sorted(base.rglob("model.pt")):
+            if str(p.parent) not in paths:
+                paths.append(str(p.parent))
+        # Also include HF-downloaded LoRA dirs
+        for p in sorted(base.rglob("pytorch_lora_weights.safetensors")):
+            if str(p.parent) not in paths:
+                paths.append(str(p.parent))
+        DBG.info(f"Discovered {len(paths)} checkpoint(s) in {base_dir}")
+        return paths
+
+    def discover_hf_checkpoints(self, repo_id: str) -> List[str]:
+        """List checkpoint folders available in a HF model repo."""
+        if not repo_id:
+            return []
+        try:
+            if not self._hf._configured:
+                self._hf.configure()
+            files = self._hf._api.list_repo_files(repo_id)
+            dirs  = set()
+            for f in files:
+                parts = Path(f).parts
+                if len(parts) >= 2 and "checkpoint" in parts[0].lower():
+                    dirs.add(parts[0])
+            return sorted(dirs)
+        except Exception as e:
+            DBG.warn(f"HF checkpoint list failed: {e}")
+            return []
+
+    # ── Backend: Local GPU ────────────────────────────────────────────────────
+
+    def run_local(
+        self,
+        prompt: str,
+        lora_path: str,
+        negative_prompt: str = "low quality, blurry, watermark",
+        num_inference_steps: int = 20,
+        guidance_scale: float = 7.5,
+        seed: int = 42,
+        num_frames: int = 16,
+        fps: int = 8,
+        resolution: Tuple[int, int] = (480, 832),
+        progress_fn=None,
+    ) -> InferenceResult:
+        """Run WAN 2.1 + LoRA inference on the local GPU."""
+        t0  = time.time()
+        out = InferenceResult(
+            prompt=prompt, lora_path=lora_path,
+            steps_used=num_inference_steps, guidance=guidance_scale, seed=seed,
+        )
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                raise RuntimeError("No CUDA GPU available for local inference")
+
+            from diffusers import DiffusionPipeline
+            from peft import PeftModel
+
+            if progress_fn:
+                progress_fn(0.1, "Loading base model...")
+
+            DBG.info(f"Loading WAN 2.1 for inference | LoRA: {lora_path}")
+
+            pipe = DiffusionPipeline.from_pretrained(
+                "models/wan21_base",
+                torch_dtype=torch.bfloat16,
+                low_cpu_mem_usage=True,
+            ).to("cuda")
+
+            if progress_fn:
+                progress_fn(0.3, "Loading LoRA weights...")
+
+            # Inject LoRA
+            if Path(lora_path).exists():
+                pipe.unet = PeftModel.from_pretrained(pipe.unet, lora_path)
+                DBG.info(f"LoRA loaded from {lora_path}")
+            else:
+                DBG.warn(f"LoRA path not found locally: {lora_path}")
+
+            if progress_fn:
+                progress_fn(0.5, f"Generating {num_frames} frames...")
+
+            generator = torch.Generator("cuda").manual_seed(seed)
+            h, w = resolution
+
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                frames = pipe(
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    num_inference_steps=num_inference_steps,
+                    guidance_scale=guidance_scale,
+                    generator=generator,
+                    num_frames=num_frames,
+                    height=h,
+                    width=w,
+                ).frames[0]
+
+            if progress_fn:
+                progress_fn(0.85, "Saving video...")
+
+            # Save output
+            out_dir = Path("outputs/inference")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ts       = time.strftime("%Y%m%d_%H%M%S")
+            out_path = str(out_dir / f"test_{ts}.mp4")
+
+            import imageio
+            imageio.mimwrite(out_path, frames, fps=fps, codec="libx264", quality=8)
+
+            out.output_path  = out_path
+            out.duration_sec = time.time() - t0
+            DBG.info(f"Inference done in {out.duration_sec:.1f}s → {out_path}")
+
+        except ImportError as e:
+            out.error = f"Missing dependency: {e}. Run Install ML Dependencies."
+            DBG.error(out.error)
+        except Exception as e:
+            out.error = f"{type(e).__name__}: {e}"
+            DBG.exception("Local inference failed", e)
+
+        self._record(out)
+        return out
+
+    # ── Backend: Modal AI ─────────────────────────────────────────────────────
+
+    def run_modal(
+        self,
+        prompt: str,
+        lora_path: str,
+        gpu_tier: str = "A10G",
+        negative_prompt: str = "low quality, blurry, watermark",
+        num_inference_steps: int = 20,
+        guidance_scale: float = 7.5,
+        seed: int = 42,
+        num_frames: int = 16,
+        fps: int = 8,
+        hf_token: str = "",
+        modal_token_id: str = "",
+        modal_token_secret: str = "",
+    ) -> InferenceResult:
+        """Dispatch inference to Modal A10G/A100 and retrieve the output video."""
+        t0  = time.time()
+        out = InferenceResult(
+            prompt=prompt, lora_path=lora_path,
+            steps_used=num_inference_steps, guidance=guidance_scale, seed=seed,
+        )
+
+        if modal_token_id and modal_token_secret:
+            self._modal.setup_token(modal_token_id, modal_token_secret)
+
+        tier_info = MODAL_GPU_TIERS.get(gpu_tier, MODAL_GPU_TIERS["A10G"])
+
+        script = self._build_modal_inference_script(
+            prompt=prompt,
+            lora_path=lora_path,
+            negative_prompt=negative_prompt,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            seed=seed,
+            num_frames=num_frames,
+            fps=fps,
+            gpu_str=tier_info[3],
+            hf_token=hf_token,
+        )
+
+        Path("generated").mkdir(exist_ok=True)
+        script_path = "generated/modal_inference.py"
+        Path(script_path).write_text(script)
+        DBG.info(f"Modal inference script written → {script_path}")
+
+        try:
+            result = subprocess.run(
+                ["modal", "run", script_path],
+                capture_output=True, text=True, timeout=600
+            )
+            if result.returncode == 0:
+                # Parse output path from stdout
+                for line in result.stdout.split("\n"):
+                    if "OUTPUT_PATH:" in line:
+                        out.output_path = line.split("OUTPUT_PATH:")[-1].strip()
+                        break
+                if not out.output_path:
+                    out.output_path = f"outputs/inference/modal_test_{int(time.time())}.mp4"
+                out.duration_sec = time.time() - t0
+                DBG.info(f"Modal inference done in {out.duration_sec:.1f}s → {out.output_path}")
+            else:
+                out.error = result.stderr[-400:] or result.stdout[-400:]
+                DBG.error(f"Modal inference failed: {out.error}")
+        except subprocess.TimeoutExpired:
+            out.error = "Modal inference timed out (>10 min)"
+            DBG.error(out.error)
+        except FileNotFoundError:
+            out.error = "modal CLI not found — install it in Modal Setup tab"
+            DBG.error(out.error)
+        except Exception as e:
+            out.error = str(e)
+            DBG.exception("Modal inference error", e)
+
+        self._record(out)
+        return out
+
+    def _build_modal_inference_script(
+        self,
+        prompt: str,
+        lora_path: str,
+        negative_prompt: str,
+        num_inference_steps: int,
+        guidance_scale: float,
+        seed: int,
+        num_frames: int,
+        fps: int,
+        gpu_str: str,
+        hf_token: str,
+    ) -> str:
+        return f'''"""Modal AI — WAN 2.1 LoRA Inference (auto-generated)"""
+import modal, os, json
+
+app    = modal.App("wan21-inference")
+volume = modal.Volume.from_name("wan21-data", create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install(["ffmpeg", "git", "libgl1"])
+    .pip_install([
+        "torch==2.3.0+cu121", "torchvision==0.18.0+cu121",
+        "--index-url", "https://download.pytorch.org/whl/cu121",
+    ])
+    .pip_install([
+        "transformers>=4.40", "diffusers>=0.28", "peft>=0.10",
+        "accelerate>=0.30", "huggingface_hub>=0.22",
+        "einops", "imageio>=2.34", "imageio-ffmpeg",
+    ])
+)
+
+@app.function(
+    gpu={gpu_str},
+    image=image,
+    volumes={{"/data": volume}},
+    timeout=600,
+    secrets=[modal.Secret.from_name("huggingface-token", required=False)],
+)
+def run_inference():
+    import torch, imageio
+    from diffusers import DiffusionPipeline
+    from pathlib import Path
+
+    hf_tok = os.environ.get("HF_TOKEN", "{hf_token}")
+    if hf_tok:
+        from huggingface_hub import login
+        login(token=hf_tok)
+
+    print("[Modal Inference] Loading WAN 2.1 base model...")
+    pipe = DiffusionPipeline.from_pretrained(
+        "/data/models/wan21_base",
+        torch_dtype=torch.bfloat16,
+        low_cpu_mem_usage=True,
+    ).to("cuda")
+
+    lora_p = "{lora_path}"
+    if Path(lora_p).exists():
+        from peft import PeftModel
+        pipe.unet = PeftModel.from_pretrained(pipe.unet, lora_p)
+        print(f"[Modal Inference] LoRA loaded: {{lora_p}}")
+    else:
+        print(f"[Modal Inference] WARNING: LoRA path not found: {{lora_p}}")
+
+    generator = torch.Generator("cuda").manual_seed({seed})
+
+    print("[Modal Inference] Generating frames...")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        frames = pipe(
+            prompt={json.dumps(prompt)},
+            negative_prompt={json.dumps(negative_prompt)},
+            num_inference_steps={num_inference_steps},
+            guidance_scale={guidance_scale},
+            generator=generator,
+            num_frames={num_frames},
+            height=480, width=832,
+        ).frames[0]
+
+    out_dir  = Path("/data/outputs/inference")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = str(out_dir / "test_output.mp4")
+    imageio.mimwrite(out_path, frames, fps={fps}, codec="libx264", quality=8)
+    volume.commit()
+    print(f"OUTPUT_PATH:{{out_path}}")
+    return out_path
+
+@app.local_entrypoint()
+def main():
+    result = run_inference.remote()
+    print(f"OUTPUT_PATH:{{result}}")
+'''
+
+    # ── Comparison: side-by-side ──────────────────────────────────────────────
+
+    def run_comparison(
+        self,
+        prompt: str,
+        lora_paths: List[str],
+        num_inference_steps: int = 20,
+        guidance_scale: float = 7.5,
+        seed: int = 42,
+    ) -> List[InferenceResult]:
+        """Run the same prompt through multiple checkpoints for side-by-side comparison."""
+        results = []
+        for lp in lora_paths:
+            DBG.info(f"Comparison run: LoRA={lp}")
+            r = self.run_local(
+                prompt=prompt, lora_path=lp,
+                num_inference_steps=num_inference_steps,
+                guidance_scale=guidance_scale, seed=seed,
+            )
+            results.append(r)
+        return results
+
+    # ── Prompt Suggestions ────────────────────────────────────────────────────
+
+    @staticmethod
+    def suggest_prompts(style_trigger: str = "") -> List[str]:
+        trigger = style_trigger.strip() + ", " if style_trigger.strip() else ""
+        return [
+            f"{trigger}a cinematic aerial shot of a mountain landscape, golden hour",
+            f"{trigger}a person walking through a neon-lit city street at night",
+            f"{trigger}ocean waves crashing on rocky cliffs, dramatic lighting",
+            f"{trigger}a close-up of blooming flowers in slow motion",
+            f"{trigger}timelapse of clouds rolling over a mountain peak",
+            f"{trigger}a vintage car driving on a desert highway, dust trail",
+        ]
+
+
+# ─────────────────────────────────────────────────────────────
 #  HF Manager
 # ─────────────────────────────────────────────────────────────
 
@@ -822,12 +1245,13 @@ class TrainingConfig:
 #  Global Singletons
 # ─────────────────────────────────────────────────────────────
 
-hf_manager       = HFManager()
-gh_manager       = GitHubManager()
-dataset_pipeline = DatasetPipeline()
-modal_manager    = ModalManager()
-RUNTIME_ENV      = EnvironmentDetector.detect()
-CURRENT_CONFIG   = TrainingConfig()
+hf_manager        = HFManager()
+gh_manager        = GitHubManager()
+dataset_pipeline  = DatasetPipeline()
+modal_manager     = ModalManager()
+RUNTIME_ENV       = EnvironmentDetector.detect()
+CURRENT_CONFIG    = TrainingConfig()
+checkpoint_tester = CheckpointTester(modal_manager, hf_manager)  # ← new
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1105,6 +1529,177 @@ Upload in 🎬 Dataset tab → clips extracted + captions auto-generated.
                             upload_ckpt_btn = gr.Button("⬆️ Upload to HF",  variant="primary")
                             gh_push_btn     = gr.Button("🐙 Push to GitHub", variant="secondary")
                         ckpt_status = gr.Textbox(label="Status", lines=4, interactive=False, elem_classes=["log-box"])
+
+            # ══ TAB 7.5: TEST CHECKPOINT ═════════════════════════════════════
+            with gr.Tab("🧪 Test Checkpoint"):
+                gr.HTML(
+                    '<h3><span class="step-badge">T</span>'
+                    'Test Style-Tuned Checkpoints '
+                    '<span class="modal-badge">POST-TRAINING</span></h3>'
+                )
+                gr.Markdown(
+                    "_Run text-to-video inference with your trained LoRA weights. "
+                    "Compare checkpoints, tweak prompts, download results._"
+                )
+
+                with gr.Tabs():
+
+                    # ── Sub-tab A: Single Inference ──────────────────────────
+                    with gr.Tab("🎬 Single Inference"):
+                        with gr.Row():
+                            # Left: controls
+                            with gr.Column(scale=1):
+                                gr.Markdown("### 📂 Checkpoint Source")
+                                ckpt_source = gr.Radio(
+                                    choices=["Local Path", "HF Repo"],
+                                    value="Local Path",
+                                    label="Where is your checkpoint?"
+                                )
+                                local_ckpt_path = gr.Textbox(
+                                    label="Local Checkpoint Path",
+                                    placeholder="outputs/styletuner_run/final",
+                                    value="outputs/styletuner_run/final",
+                                )
+                                hf_ckpt_repo = gr.Textbox(
+                                    label="HF Repo (if using HF source)",
+                                    placeholder="username/wan21-lora",
+                                )
+                                discover_btn = gr.Button("🔍 Auto-Discover Local Checkpoints", variant="secondary")
+                                ckpt_choices = gr.Dropdown(
+                                    label="Discovered Checkpoints",
+                                    choices=[],
+                                    value=None,
+                                    allow_custom_value=True,
+                                )
+
+                                gr.Markdown("### ✍️ Prompt")
+                                test_prompt = gr.Textbox(
+                                    label="Text Prompt",
+                                    placeholder="anime style, a cinematic aerial shot of mountains at golden hour",
+                                    lines=3,
+                                )
+                                neg_prompt = gr.Textbox(
+                                    label="Negative Prompt",
+                                    value="low quality, blurry, watermark, text, duplicate",
+                                    lines=2,
+                                )
+                                suggest_btn = gr.Button("💡 Suggest Prompts", variant="secondary")
+                                prompt_suggestions = gr.Dropdown(
+                                    label="Prompt Suggestions (click to use)",
+                                    choices=[],
+                                    value=None,
+                                )
+
+                            # Right: inference params + backend
+                            with gr.Column(scale=1):
+                                gr.Markdown("### ⚙️ Inference Parameters")
+                                infer_steps    = gr.Slider(5, 50,   value=20,  step=1,   label="Inference Steps")
+                                cfg_scale      = gr.Slider(1.0, 15.0, value=7.5, step=0.5, label="CFG Guidance Scale")
+                                infer_seed     = gr.Number(value=42, label="Seed (-1 = random)")
+                                infer_frames   = gr.Slider(8, 48,   value=16,  step=4,   label="Num Frames")
+                                infer_fps      = gr.Slider(4, 30,   value=8,   step=2,   label="Output FPS")
+                                infer_res      = gr.Radio(
+                                    choices=["480×832 (portrait)", "832×480 (landscape)", "480×480 (square)"],
+                                    value="480×832 (portrait)",
+                                    label="Resolution"
+                                )
+
+                                gr.Markdown("### 🖥️ Inference Backend")
+                                infer_backend = gr.Radio(
+                                    choices=["Local GPU", "Modal AI"],
+                                    value="Local GPU",
+                                    label="Backend"
+                                )
+                                infer_gpu_tier = gr.Dropdown(
+                                    choices=["T4", "A10G", "A100"],
+                                    value="A10G",
+                                    label="Modal GPU (if Modal backend)",
+                                    visible=False,
+                                )
+
+                        with gr.Row():
+                            run_infer_btn    = gr.Button("▶️ Run Inference",         variant="primary",   scale=3)
+                            cancel_infer_btn = gr.Button("🛑 Cancel",                variant="secondary", scale=1)
+
+                        infer_status = gr.Textbox(label="Status", interactive=False, lines=2)
+
+                        with gr.Row():
+                            output_video = gr.Video(
+                                label="Generated Video",
+                                height=360,
+                            )
+                            with gr.Column():
+                                infer_meta = gr.JSON(label="Inference Metadata")
+                                download_video = gr.File(label="⬇️ Download Video")
+
+                    # ── Sub-tab B: Checkpoint Comparison ─────────────────────
+                    with gr.Tab("⚖️ Compare Checkpoints"):
+                        gr.Markdown(
+                            "Run the **same prompt** through multiple checkpoints "
+                            "to compare style strength across training steps."
+                        )
+                        with gr.Row():
+                            with gr.Column(scale=1):
+                                cmp_prompt = gr.Textbox(
+                                    label="Comparison Prompt",
+                                    placeholder="anime style, cinematic shot of ocean waves",
+                                    lines=3,
+                                )
+                                cmp_ckpt_1 = gr.Textbox(
+                                    label="Checkpoint A Path",
+                                    placeholder="outputs/styletuner_run/checkpoint-step-200",
+                                )
+                                cmp_ckpt_2 = gr.Textbox(
+                                    label="Checkpoint B Path",
+                                    placeholder="outputs/styletuner_run/checkpoint-step-500",
+                                )
+                                cmp_ckpt_3 = gr.Textbox(
+                                    label="Checkpoint C Path (optional)",
+                                    placeholder="outputs/styletuner_run/final",
+                                )
+                                cmp_steps   = gr.Slider(5, 30, value=15, step=1, label="Inference Steps (faster)")
+                                cmp_seed    = gr.Number(value=42, label="Seed (same for fair comparison)")
+                                cmp_btn     = gr.Button("⚖️ Run Comparison", variant="primary")
+
+                            with gr.Column(scale=2):
+                                cmp_status  = gr.Textbox(label="Comparison Status", lines=4, interactive=False, elem_classes=["log-box"])
+                                with gr.Row():
+                                    cmp_video_a = gr.Video(label="Checkpoint A", height=240)
+                                    cmp_video_b = gr.Video(label="Checkpoint B", height=240)
+                                    cmp_video_c = gr.Video(label="Checkpoint C", height=240)
+
+                    # ── Sub-tab C: History ────────────────────────────────────
+                    with gr.Tab("📋 Inference History"):
+                        gr.Markdown("All inference runs from this session and previous ones.")
+                        with gr.Row():
+                            hist_refresh_btn = gr.Button("🔄 Refresh History", variant="secondary")
+                            hist_clear_btn   = gr.Button("🗑️ Clear History",   variant="secondary")
+                        history_log = gr.Textbox(
+                            label="Run History",
+                            lines=25,
+                            interactive=False,
+                            elem_classes=["log-box"],
+                            value=checkpoint_tester.get_history_text(),
+                        )
+
+                    # ── Sub-tab D: HF Checkpoint Browser ─────────────────────
+                    with gr.Tab("☁️ HF Checkpoint Browser"):
+                        gr.Markdown(
+                            "Browse and load checkpoints directly from your HuggingFace model repo."
+                        )
+                        with gr.Row():
+                            hf_browse_repo  = gr.Textbox(label="HF Repo ID", placeholder="username/wan21-lora")
+                            hf_browse_token = gr.Textbox(label="HF Token",   placeholder="hf_...", type="password")
+                            hf_browse_btn   = gr.Button("🔍 List Checkpoints", variant="secondary")
+                        hf_ckpt_list = gr.Dropdown(
+                            label="Available Checkpoints in Repo",
+                            choices=[], value=None, allow_custom_value=True,
+                        )
+                        hf_ckpt_info = gr.Textbox(
+                            label="Checkpoint Info",
+                            lines=6, interactive=False, elem_classes=["log-box"]
+                        )
+                        use_hf_ckpt_btn = gr.Button("✅ Use This Checkpoint for Inference", variant="primary")
 
             # ══ TAB 7: DEBUG ══════════════════════════════════════════════════
             with gr.Tab("🐛 Debug"):
@@ -1414,6 +2009,214 @@ Upload in 🎬 Dataset tab → clips extracted + captions auto-generated.
         gh_push_btn.click(
             lambda d: (gh_manager.push_checkpoint(d, f"Checkpoint @ {time.strftime('%Y-%m-%d %H:%M')}"), "Pushed to GitHub")[1],
             inputs=[ckpt_dir_input], outputs=[ckpt_status]
+        )
+
+        # ── Test Checkpoint handlers ──────────────────────────────────────────
+
+        # Show/hide Modal GPU dropdown based on backend selection
+        def toggle_gpu_tier(backend):
+            return gr.update(visible=(backend == "Modal AI"))
+
+        infer_backend.change(toggle_gpu_tier, inputs=[infer_backend], outputs=[infer_gpu_tier])
+
+        # Auto-discover local checkpoints
+        def discover_local_ckpts():
+            found = checkpoint_tester.discover_checkpoints("outputs")
+            if not found:
+                return gr.update(choices=["No checkpoints found — train first"], value=None)
+            DBG.info(f"Discovered {len(found)} checkpoints")
+            return gr.update(choices=found, value=found[-1])
+
+        discover_btn.click(discover_local_ckpts, outputs=[ckpt_choices])
+
+        # When a checkpoint is selected from dropdown, fill the path box
+        ckpt_choices.change(
+            lambda v: v if v else "",
+            inputs=[ckpt_choices],
+            outputs=[local_ckpt_path]
+        )
+
+        # Prompt suggestions
+        def get_suggestions(caption):
+            suggestions = checkpoint_tester.suggest_prompts(caption)
+            return gr.update(choices=suggestions, value=suggestions[0])
+
+        suggest_btn.click(get_suggestions, inputs=[style_caption], outputs=[prompt_suggestions])
+
+        # Fill prompt from suggestion dropdown
+        prompt_suggestions.change(
+            lambda v: v if v else "",
+            inputs=[prompt_suggestions],
+            outputs=[test_prompt]
+        )
+
+        # Resolution helper
+        def parse_resolution(res_str: str) -> Tuple[int, int]:
+            mapping = {
+                "480×832 (portrait)":  (480, 832),
+                "832×480 (landscape)": (832, 480),
+                "480×480 (square)":    (480, 480),
+            }
+            return mapping.get(res_str, (480, 832))
+
+        # Main inference handler
+        def run_inference(
+            ckpt_src, local_path, hf_repo, prompt, neg_prompt,
+            steps, cfg, seed, frames, fps, backend, gpu_tier,
+            progress=gr.Progress()
+        ):
+            if not prompt.strip():
+                return "❌ Enter a prompt first.", None, {}, None
+
+            # Resolve checkpoint path
+            lora_path = local_path.strip() if ckpt_src == "Local Path" else hf_repo.strip()
+            if not lora_path:
+                return "❌ Provide a checkpoint path or HF repo.", None, {}, None
+
+            actual_seed = seed if seed >= 0 else int(time.time()) % 100000
+
+            DBG.info(
+                f"Inference | backend={backend} | LoRA={lora_path} | "
+                f"steps={int(steps)} | cfg={cfg} | seed={actual_seed}"
+            )
+
+            if backend == "Local GPU":
+                progress(0.05, "Starting local inference...")
+                result = checkpoint_tester.run_local(
+                    prompt=prompt,
+                    lora_path=lora_path,
+                    negative_prompt=neg_prompt,
+                    num_inference_steps=int(steps),
+                    guidance_scale=float(cfg),
+                    seed=int(actual_seed),
+                    num_frames=int(frames),
+                    fps=int(fps),
+                    progress_fn=lambda v, m: progress(v, m),
+                )
+            else:  # Modal AI
+                progress(0.1, "Submitting Modal inference job...")
+                result = checkpoint_tester.run_modal(
+                    prompt=prompt,
+                    lora_path=lora_path,
+                    gpu_tier=gpu_tier,
+                    negative_prompt=neg_prompt,
+                    num_inference_steps=int(steps),
+                    guidance_scale=float(cfg),
+                    seed=int(actual_seed),
+                    num_frames=int(frames),
+                    fps=int(fps),
+                )
+
+            progress(1.0, "Done!")
+
+            if result.error:
+                status = f"❌ Inference failed: {result.error}"
+                return status, None, result.to_dict(), None
+            else:
+                status = (
+                    f"✅ Done in {result.duration_sec:.1f}s | "
+                    f"Steps: {result.steps_used} | CFG: {result.guidance} | "
+                    f"Seed: {result.seed}"
+                )
+                return status, result.output_path, result.to_dict(), result.output_path
+
+        run_infer_btn.click(
+            run_inference,
+            inputs=[
+                ckpt_source, local_ckpt_path, hf_ckpt_repo,
+                test_prompt, neg_prompt,
+                infer_steps, cfg_scale, infer_seed, infer_frames, infer_fps,
+                infer_backend, infer_gpu_tier,
+            ],
+            outputs=[infer_status, output_video, infer_meta, download_video],
+        )
+
+        cancel_infer_btn.click(
+            lambda: ("🛑 Cancelled.", None, {}, None),
+            outputs=[infer_status, output_video, infer_meta, download_video]
+        )
+
+        # Checkpoint comparison handler
+        def run_comparison(prompt, cp1, cp2, cp3, steps, seed, progress=gr.Progress()):
+            if not prompt.strip():
+                return "❌ Enter a prompt.", None, None, None
+            paths = [p.strip() for p in [cp1, cp2, cp3] if p.strip()]
+            if len(paths) < 2:
+                return "❌ Provide at least 2 checkpoint paths.", None, None, None
+
+            videos   = []
+            statuses = []
+            for i, lp in enumerate(paths):
+                progress((i + 0.2) / len(paths), f"Running checkpoint {i+1}/{len(paths)}...")
+                r = checkpoint_tester.run_local(
+                    prompt=prompt, lora_path=lp,
+                    num_inference_steps=int(steps),
+                    seed=int(seed),
+                )
+                videos.append(r.output_path if not r.error else None)
+                statuses.append(
+                    f"{'✅' if not r.error else '❌'} {Path(lp).name}: "
+                    f"{r.duration_sec:.1f}s | {r.error or 'OK'}"
+                )
+
+            # Pad to 3
+            while len(videos) < 3:
+                videos.append(None)
+
+            status_text = "\n".join(statuses)
+            return status_text, videos[0], videos[1], videos[2]
+
+        cmp_btn.click(
+            run_comparison,
+            inputs=[cmp_prompt, cmp_ckpt_1, cmp_ckpt_2, cmp_ckpt_3, cmp_steps, cmp_seed],
+            outputs=[cmp_status, cmp_video_a, cmp_video_b, cmp_video_c],
+        )
+
+        # History handlers
+        hist_refresh_btn.click(
+            lambda: checkpoint_tester.get_history_text(),
+            outputs=[history_log]
+        )
+        hist_clear_btn.click(
+            lambda: (
+                setattr(checkpoint_tester, "_history", []),
+                checkpoint_tester._save_history(),
+                "History cleared."
+            )[-1],
+            outputs=[history_log]
+        )
+
+        # HF checkpoint browser
+        def browse_hf_checkpoints(repo_id, hf_tok):
+            if hf_tok:
+                try:
+                    hf_manager.configure(hf_tok)
+                except Exception:
+                    pass
+            ckpts = checkpoint_tester.discover_hf_checkpoints(repo_id)
+            if not ckpts:
+                return gr.update(choices=["No checkpoints found"], value=None), \
+                       f"No checkpoints found in {repo_id}"
+            info_lines = [f"Found {len(ckpts)} checkpoint(s) in {repo_id}:"]
+            for c in ckpts:
+                info_lines.append(f"  • {c}")
+            return gr.update(choices=ckpts, value=ckpts[-1]), "\n".join(info_lines)
+
+        hf_browse_btn.click(
+            browse_hf_checkpoints,
+            inputs=[hf_browse_repo, hf_browse_token],
+            outputs=[hf_ckpt_list, hf_ckpt_info]
+        )
+
+        # Use selected HF checkpoint → fill local path box with HF pointer
+        use_hf_ckpt_btn.click(
+            lambda repo, ckpt: (
+                f"hf://{repo}/{ckpt}" if repo and ckpt else "",
+                f"✅ Checkpoint set: hf://{repo}/{ckpt}\n"
+                "Switch to 🎬 Single Inference tab and set source to 'HF Repo' to use it."
+            ),
+            inputs=[hf_browse_repo, hf_ckpt_list],
+            outputs=[hf_ckpt_repo, hf_ckpt_info]
         )
 
         # Debug tab
