@@ -1100,14 +1100,76 @@ class GitHubManager:
 # ─────────────────────────────────────────────────────────────
 
 class DatasetPipeline:
-    SUPPORTED_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+    SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+    SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
     def __init__(self, output_dir: str = "dataset"):
-        self.output_dir    = Path(output_dir)
-        self.clips_dir     = self.output_dir / "clips"
-        self.captions_file = self.output_dir / "captions.json"
+        self.output_dir      = Path(output_dir)
+        self.clips_dir       = self.output_dir / "clips"
+        self.images_dir      = self.output_dir / "images"
+        self.captions_file   = self.output_dir / "captions.json"
+        self.manifest_file   = self.output_dir / "manifest.json"   # tracks all added files
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.clips_dir.mkdir(exist_ok=True)
+        self.images_dir.mkdir(exist_ok=True)
+
+    # ── Persistent manifest (so uploads accumulate across sessions) ───────────
+
+    def _load_manifest(self) -> Dict:
+        if self.manifest_file.exists():
+            try:
+                with open(self.manifest_file) as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {"videos": [], "images": [], "clips": [], "added_at": []}
+
+    def _save_manifest(self, manifest: Dict):
+        with open(self.manifest_file, "w") as f:
+            json.dump(manifest, f, indent=2)
+
+    def add_files(self, file_paths: List[str], style_prompt: str = "") -> Tuple[List[str], List[str], List[str]]:
+        """
+        Add new files to the dataset (accumulative — doesn't erase previous uploads).
+        Returns (added_videos, added_images, errors).
+        """
+        manifest = self._load_manifest()
+        added_videos, added_images, errors = [], [], []
+
+        for fp in file_paths:
+            p = Path(fp)
+            if not p.exists():
+                errors.append(f"Not found: {p.name}")
+                continue
+            ext = p.suffix.lower()
+
+            if ext in self.SUPPORTED_VIDEO_EXTS:
+                if p.stat().st_size < 1024:
+                    errors.append(f"Too small (corrupt?): {p.name}")
+                    continue
+                dest = self.output_dir / p.name
+                if str(dest) != str(p):
+                    import shutil
+                    shutil.copy2(str(p), str(dest))
+                if str(dest) not in manifest["videos"]:
+                    manifest["videos"].append(str(dest))
+                    manifest["added_at"].append(time.strftime("%Y-%m-%d %H:%M:%S"))
+                added_videos.append(str(dest))
+
+            elif ext in self.SUPPORTED_IMAGE_EXTS:
+                dest = self.images_dir / p.name
+                if str(dest) != str(p):
+                    import shutil
+                    shutil.copy2(str(p), str(dest))
+                if str(dest) not in manifest["images"]:
+                    manifest["images"].append(str(dest))
+                    manifest["added_at"].append(time.strftime("%Y-%m-%d %H:%M:%S"))
+                added_images.append(str(dest))
+            else:
+                errors.append(f"Unsupported format: {p.name} (use mp4/mov/jpg/png)")
+
+        self._save_manifest(manifest)
+        return added_videos, added_images, errors
 
     def validate_videos(self, file_paths):
         valid, errors = [], []
@@ -1115,7 +1177,7 @@ class DatasetPipeline:
             p = Path(fp)
             if not p.exists():
                 errors.append(f"Not found: {fp}")
-            elif p.suffix.lower() not in self.SUPPORTED_EXTS:
+            elif p.suffix.lower() not in self.SUPPORTED_VIDEO_EXTS:
                 errors.append(f"Unsupported: {p.name}")
             elif p.stat().st_size < 1024:
                 errors.append(f"Too small: {p.name}")
@@ -1126,6 +1188,7 @@ class DatasetPipeline:
     def extract_clips(self, video_paths, clip_duration=3.0,
                       resolution=(480, 832), fps=16, progress_fn=None):
         clips = []
+        manifest = self._load_manifest()
         for i, vp in enumerate(video_paths):
             try:
                 src = Path(vp)
@@ -1143,7 +1206,11 @@ class DatasetPipeline:
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 if r.returncode == 0:
                     new = sorted(self.clips_dir.glob(f"{src.stem}_clip_*.mp4"))
-                    clips.extend([str(c) for c in new])
+                    new_strs = [str(c) for c in new]
+                    clips.extend(new_strs)
+                    for ns in new_strs:
+                        if ns not in manifest["clips"]:
+                            manifest["clips"].append(ns)
                     DBG.info(f"Extracted {len(new)} clips from {src.name}")
                 else:
                     DBG.error(f"ffmpeg: {r.stderr[:150]}")
@@ -1151,20 +1218,67 @@ class DatasetPipeline:
                     progress_fn((i + 1) / len(video_paths), f"Processed {src.name}")
             except Exception as e:
                 DBG.exception(f"Clip extraction: {vp}", e)
+        self._save_manifest(manifest)
+        return clips
+
+    def images_to_video_clips(self, image_paths: List[str], fps: int = 4,
+                               resolution: Tuple[int, int] = (480, 832),
+                               progress_fn=None) -> List[str]:
+        """Convert image dataset to short video clips (2s each) for training."""
+        clips = []
+        w, h  = resolution
+        manifest = self._load_manifest()
+        for i, ip in enumerate(image_paths):
+            try:
+                src      = Path(ip)
+                out_path = str(self.clips_dir / f"{src.stem}_imgclip.mp4")
+                # Loop image for 2 seconds at given fps
+                cmd = [
+                    "ffmpeg", "-loop", "1", "-i", str(src),
+                    "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+                    "-c:v", "libx264", "-t", "2", "-r", str(fps),
+                    "-pix_fmt", "yuv420p", out_path,
+                    "-y", "-loglevel", "error"
+                ]
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode == 0:
+                    clips.append(out_path)
+                    if out_path not in manifest["clips"]:
+                        manifest["clips"].append(out_path)
+                    DBG.info(f"Image → clip: {src.name}")
+                else:
+                    DBG.error(f"ffmpeg image clip: {r.stderr[:100]}")
+                if progress_fn:
+                    progress_fn((i + 1) / len(image_paths), f"Converting {src.name}")
+            except Exception as e:
+                DBG.exception(f"Image-to-clip: {ip}", e)
+        self._save_manifest(manifest)
         return clips
 
     def auto_caption(self, clip_paths, style_prompt=""):
-        captions = {
+        # Load existing captions to append (not overwrite)
+        existing = {}
+        if self.captions_file.exists():
+            try:
+                with open(self.captions_file) as f:
+                    existing = json.load(f)
+            except Exception:
+                pass
+        new_caps = {
             cp: f"{style_prompt}, high quality video" if style_prompt else Path(cp).stem
             for cp in clip_paths
         }
+        existing.update(new_caps)
         with open(self.captions_file, "w") as f:
-            json.dump(captions, f, indent=2)
-        return captions
+            json.dump(existing, f, indent=2)
+        return existing
 
     def get_stats(self):
-        clips = list(self.clips_dir.glob("*.mp4"))
-        caps = {}
+        manifest = self._load_manifest()
+        clips    = list(self.clips_dir.glob("*.mp4"))
+        images   = list(self.images_dir.glob("*"))
+        caps     = {}
         if self.captions_file.exists():
             try:
                 with open(self.captions_file) as f:
@@ -1173,10 +1287,26 @@ class DatasetPipeline:
                 pass
         return {
             "total_clips":    len(clips),
+            "total_images":   len(images),
             "total_captions": len(caps),
+            "source_videos":  len(manifest.get("videos", [])),
+            "source_images":  len(manifest.get("images", [])),
             "clips_dir":      str(self.clips_dir),
+            "images_dir":     str(self.images_dir),
             "ready":          len(clips) > 0 and len(caps) > 0,
         }
+
+    def clear_dataset(self):
+        """Wipe all clips, images, captions and manifest."""
+        import shutil
+        for d in [self.clips_dir, self.images_dir]:
+            if d.exists():
+                shutil.rmtree(d)
+                d.mkdir()
+        for f in [self.captions_file, self.manifest_file]:
+            if f.exists():
+                f.unlink()
+        DBG.info("Dataset cleared")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1242,6 +1372,354 @@ class TrainingConfig:
 
 
 # ─────────────────────────────────────────────────────────────
+#  Colab Trainer — end-to-end guided training on Colab T4
+# ─────────────────────────────────────────────────────────────
+
+class ColabTrainer:
+    """
+    Full training pipeline for Google Colab T4 GPU.
+    Handles: env setup → dataset → model download → training →
+             checkpoint save (runtime + HF + Google Drive).
+    """
+
+    DRIVE_CKPT_DIR  = "/content/drive/MyDrive/wan21_checkpoints"
+    RUNTIME_CKPT_DIR = "outputs/styletuner_run"
+
+    def __init__(self):
+        self._proc:    Optional[subprocess.Popen] = None
+        self._stop:    threading.Event            = threading.Event()
+        self._log:     List[str]                  = []
+        self._lock:    threading.Lock             = threading.Lock()
+        self._status:  str                        = "idle"
+
+    # ── Environment ───────────────────────────────────────────────────────────
+
+    def detect_colab_env(self) -> Dict[str, Any]:
+        """Return everything the user needs to know about their Colab env."""
+        info: Dict[str, Any] = {}
+
+        # Is this Colab?
+        info["is_colab"]       = os.path.exists("/content")
+        info["drive_mounted"]  = os.path.exists("/content/drive/MyDrive")
+
+        # GPU
+        gpu = EnvironmentDetector.get_gpu_info()
+        info["gpu_name"]       = gpu["name"]
+        info["gpu_vram"]       = gpu["total"]
+        info["gpu_free"]       = gpu["free"]
+        info["gpu_available"]  = gpu["available"]
+
+        # T4-specific check
+        info["is_t4"]          = "T4" in gpu["name"]
+        info["vram_ok"]        = gpu["available"] and "16" in gpu.get("total", "")
+
+        # ffmpeg
+        try:
+            subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
+            info["ffmpeg_ok"]  = True
+        except Exception:
+            info["ffmpeg_ok"]  = False
+
+        # Python packages
+        for pkg in ["torch", "peft", "diffusers", "bitsandbytes", "accelerate"]:
+            try:
+                __import__(pkg)
+                info[f"pkg_{pkg}"] = True
+            except ImportError:
+                info[f"pkg_{pkg}"] = False
+
+        info["runtime_ckpt_dir"] = self.RUNTIME_CKPT_DIR
+        info["drive_ckpt_dir"]   = self.DRIVE_CKPT_DIR
+
+        return info
+
+    def build_env_report(self) -> str:
+        """Human-readable environment report for the UI."""
+        info  = self.detect_colab_env()
+        lines = []
+
+        lines.append("═══ Colab Environment Check ═══")
+        lines.append(f"  Colab runtime   : {'✅ Yes' if info['is_colab'] else '⚠️  Not Colab (local)'}")
+        lines.append(f"  Google Drive    : {'✅ Mounted' if info['drive_mounted'] else '❌ Not mounted (run Mount Drive cell)'}")
+        lines.append("")
+        lines.append("═══ GPU ═══")
+        lines.append(f"  GPU             : {info['gpu_name']}")
+        lines.append(f"  VRAM Total      : {info['gpu_vram']}")
+        lines.append(f"  VRAM Free       : {info['gpu_free']}")
+        if info["is_t4"]:
+            lines.append("  T4 detected     : ✅ Ideal for WAN 2.1 StyleTuner")
+        elif info["gpu_available"]:
+            lines.append("  GPU detected    : ✅ (not T4, check VRAM ≥15GB)")
+        else:
+            lines.append("  GPU             : ❌ No GPU! Go to Runtime → Change Runtime Type → T4")
+        lines.append("")
+        lines.append("═══ Dependencies ═══")
+        for pkg in ["torch", "peft", "diffusers", "bitsandbytes", "accelerate"]:
+            ok = info.get(f"pkg_{pkg}", False)
+            lines.append(f"  {pkg:<20}: {'✅ installed' if ok else '❌ missing  → click Install'}")
+        lines.append(f"  ffmpeg              : {'✅ installed' if info['ffmpeg_ok'] else '❌ missing  → click Install'}")
+        lines.append("")
+        lines.append("═══ Checkpoint Storage ═══")
+        lines.append(f"  Runtime storage : {self.RUNTIME_CKPT_DIR}")
+        lines.append(f"  Google Drive    : {self.DRIVE_CKPT_DIR}")
+        lines.append(f"  HuggingFace     : auto-push every N steps (set repo below)")
+        lines.append("")
+
+        all_ok = (info["gpu_available"] and info["ffmpeg_ok"] and
+                  info.get("pkg_torch") and info.get("pkg_peft"))
+        lines.append("═══ Status ═══")
+        lines.append("  🟢 READY TO TRAIN" if all_ok else
+                     "  🔴 Fix issues above before training")
+        return "\n".join(lines)
+
+    # ── Install ───────────────────────────────────────────────────────────────
+
+    def install_colab_deps(self, progress_fn=None) -> str:
+        """Install all ML deps optimised for Colab T4."""
+        steps = [
+            ("ffmpeg",             ["apt-get", "install", "-y", "-q", "ffmpeg"]),
+            ("torch+cu121",        [sys.executable, "-m", "pip", "install", "-q",
+                                    "torch==2.3.0+cu121", "torchvision==0.18.0+cu121",
+                                    "--index-url", "https://download.pytorch.org/whl/cu121"]),
+            ("transformers",       [sys.executable, "-m", "pip", "install", "-q", "transformers>=4.40"]),
+            ("diffusers",          [sys.executable, "-m", "pip", "install", "-q", "diffusers>=0.28"]),
+            ("peft",               [sys.executable, "-m", "pip", "install", "-q", "peft>=0.10"]),
+            ("accelerate",         [sys.executable, "-m", "pip", "install", "-q", "accelerate>=0.30"]),
+            ("bitsandbytes",       [sys.executable, "-m", "pip", "install", "-q", "bitsandbytes>=0.43"]),
+            ("xformers",           [sys.executable, "-m", "pip", "install", "-q", "xformers"]),
+            ("huggingface_hub",    [sys.executable, "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]>=0.22"]),
+            ("einops+imageio+decord", [sys.executable, "-m", "pip", "install", "-q",
+                                       "einops", "imageio>=2.34", "imageio-ffmpeg", "decord", "av"]),
+        ]
+        log = []
+        for i, (label, cmd) in enumerate(steps):
+            if progress_fn:
+                progress_fn((i + 0.5) / len(steps), f"Installing {label}...")
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                status = "✅" if r.returncode == 0 else "❌"
+                msg    = f"{status} {label}"
+                if r.returncode != 0:
+                    msg += f"\n  ERROR: {r.stderr[:200]}"
+                log.append(msg)
+                DBG.info(msg)
+            except subprocess.TimeoutExpired:
+                log.append(f"⏰ {label} timed out")
+            except Exception as e:
+                log.append(f"❌ {label}: {e}")
+            if progress_fn:
+                progress_fn((i + 1) / len(steps), log[-1].split("\n")[0])
+        return "\n".join(log)
+
+    # ── Checkpoint Storage Helpers ────────────────────────────────────────────
+
+    def save_checkpoint_to_drive(self, ckpt_dir: str) -> Tuple[bool, str]:
+        """Copy a checkpoint folder to Google Drive."""
+        if not os.path.exists("/content/drive/MyDrive"):
+            return False, "Google Drive not mounted. Run the Mount Drive cell first."
+        try:
+            import shutil
+            dest = Path(self.DRIVE_CKPT_DIR)
+            dest.mkdir(parents=True, exist_ok=True)
+            ckpt_name = Path(ckpt_dir).name
+            dest_path = dest / ckpt_name
+            if dest_path.exists():
+                shutil.rmtree(dest_path)
+            shutil.copytree(ckpt_dir, str(dest_path))
+            msg = f"✅ Saved to Drive: {dest_path}"
+            DBG.info(msg)
+            return True, msg
+        except Exception as e:
+            return False, f"❌ Drive save failed: {e}"
+
+    def save_checkpoint_to_hf(self, ckpt_dir: str, repo_id: str,
+                               hf_mgr: "HFManager") -> Tuple[bool, str]:
+        """Upload checkpoint to HuggingFace."""
+        if not repo_id:
+            return False, "No HF repo ID provided."
+        try:
+            if not hf_mgr._configured:
+                hf_mgr.configure()
+            url = hf_mgr.upload_checkpoint(ckpt_dir, repo_id)
+            msg = f"✅ Uploaded to HF: {url}"
+            DBG.info(msg)
+            return True, msg
+        except Exception as e:
+            return False, f"❌ HF upload failed: {e}"
+
+    def list_checkpoints(self) -> List[Dict]:
+        """List all checkpoints saved in runtime and Drive."""
+        results = []
+        for base, label in [
+            (self.RUNTIME_CKPT_DIR, "Runtime"),
+            (self.DRIVE_CKPT_DIR,   "Drive"),
+        ]:
+            p = Path(base)
+            if not p.exists():
+                continue
+            for child in sorted(p.iterdir()):
+                if child.is_dir():
+                    has_lora = (child / "adapter_config.json").exists() or \
+                               (child / "model.pt").exists()
+                    meta_file = child / "meta.json"
+                    meta = {}
+                    if meta_file.exists():
+                        try:
+                            with open(meta_file) as f:
+                                meta = json.load(f)
+                        except Exception:
+                            pass
+                    results.append({
+                        "path":     str(child),
+                        "name":     child.name,
+                        "storage":  label,
+                        "has_lora": has_lora,
+                        "step":     meta.get("step", "?"),
+                        "loss":     meta.get("loss", "?"),
+                        "saved_at": meta.get("timestamp", "?"),
+                        "size_mb":  round(sum(
+                            f.stat().st_size for f in child.rglob("*") if f.is_file()
+                        ) / 1e6, 1),
+                    })
+        return results
+
+    def build_checkpoint_table(self) -> str:
+        ckpts = self.list_checkpoints()
+        if not ckpts:
+            return "No checkpoints found yet.\nTrain first, then checkpoints appear here."
+        lines = [f"{'Storage':<10} {'Name':<30} {'Step':<8} {'Loss':<8} {'Size MB':<10} {'LoRA?':<6}"]
+        lines.append("─" * 75)
+        for c in ckpts:
+            lines.append(
+                f"{c['storage']:<10} {c['name']:<30} {str(c['step']):<8} "
+                f"{str(c['loss']):<8} {str(c['size_mb']):<10} {'✓' if c['has_lora'] else '✗'}"
+            )
+        return "\n".join(lines)
+
+    # ── Training Loop ─────────────────────────────────────────────────────────
+
+    def _append_log(self, line: str):
+        with self._lock:
+            self._log.append(line)
+            if len(self._log) > 2000:
+                self._log = self._log[-2000:]
+
+    def get_log(self) -> str:
+        with self._lock:
+            return "\n".join(self._log[-300:])
+
+    def start_training(
+        self,
+        config: Dict[str, Any],
+        hf_token: str,
+        hf_repo_id: str,
+        save_to_drive: bool,
+        save_to_hf: bool,
+        hf_mgr: "HFManager",
+    ) -> Tuple[bool, str]:
+        """Start training subprocess and stream logs."""
+        if self._status == "running":
+            return False, "Training already running. Stop it first."
+
+        cfg_path = "configs/training_config.json"
+        Path("configs").mkdir(exist_ok=True)
+        with open(cfg_path, "w") as f:
+            json.dump(config, f, indent=2)
+
+        self._stop.clear()
+        self._log.clear()
+        self._status = "running"
+
+        script = Path("src/train_wan21.py")
+        if not script.exists():
+            self._status = "idle"
+            return False, (
+                "❌ src/train_wan21.py not found.\n"
+                "Clone the repo: git clone https://github.com/varunmulay-droid/betel-t2v.git"
+            )
+
+        def _run():
+            try:
+                self._append_log(f"[{time.strftime('%H:%M:%S')}] ══ Starting Colab T4 Training ══")
+                self._append_log(f"[{time.strftime('%H:%M:%S')}] Config: {cfg_path}")
+                self._append_log(f"[{time.strftime('%H:%M:%S')}] Steps: {config.get('max_train_steps')} | "
+                                  f"LoRA r={config.get('lora',{}).get('r',16)} | "
+                                  f"LR={config.get('learning_rate')}")
+
+                env = os.environ.copy()
+                if hf_token:
+                    env["HF_TOKEN"] = hf_token
+
+                self._proc = subprocess.Popen(
+                    [sys.executable, str(script), "--config", cfg_path],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1, env=env,
+                )
+                save_steps = config.get("save_steps", 200)
+                step_count = 0
+
+                for line in iter(self._proc.stdout.readline, ""):
+                    if self._stop.is_set():
+                        self._proc.terminate()
+                        self._append_log(f"[{time.strftime('%H:%M:%S')}] ⚠️  Training stopped by user")
+                        self._status = "stopped"
+                        return
+
+                    clean = line.rstrip()
+                    if clean:
+                        self._append_log(clean)
+                        DBG.info(f"[Colab] {clean}")
+
+                    # Detect checkpoint saves and mirror them
+                    if "Checkpoint saved" in clean or f"step-{step_count}" in clean:
+                        ckpt_dir = config.get("output_dir", self.RUNTIME_CKPT_DIR)
+                        if save_to_drive:
+                            ok_, msg = self.save_checkpoint_to_drive(ckpt_dir)
+                            self._append_log(f"[{time.strftime('%H:%M:%S')}] Drive: {msg}")
+                        if save_to_hf and hf_repo_id:
+                            ok_, msg = self.save_checkpoint_to_hf(ckpt_dir, hf_repo_id, hf_mgr)
+                            self._append_log(f"[{time.strftime('%H:%M:%S')}] HF: {msg}")
+
+                self._proc.wait()
+                rc = self._proc.returncode
+                if rc == 0:
+                    self._append_log(f"[{time.strftime('%H:%M:%S')}] ✅ Training COMPLETED!")
+                    self._status = "completed"
+                    # Final save
+                    final_dir = Path(config.get("output_dir", self.RUNTIME_CKPT_DIR)) / "final"
+                    if save_to_drive and final_dir.exists():
+                        ok_, msg = self.save_checkpoint_to_drive(str(final_dir))
+                        self._append_log(f"[{time.strftime('%H:%M:%S')}] Drive (final): {msg}")
+                    if save_to_hf and hf_repo_id and final_dir.exists():
+                        ok_, msg = self.save_checkpoint_to_hf(str(final_dir), hf_repo_id, hf_mgr)
+                        self._append_log(f"[{time.strftime('%H:%M:%S')}] HF (final): {msg}")
+                else:
+                    self._append_log(f"[{time.strftime('%H:%M:%S')}] ❌ Training FAILED (exit {rc})")
+                    self._status = "failed"
+            except Exception as e:
+                DBG.exception("Colab training thread", e)
+                self._append_log(f"[{time.strftime('%H:%M:%S')}] EXCEPTION: {e}")
+                self._status = "failed"
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        return True, "✅ Training started — watch log below"
+
+    def stop_training(self) -> str:
+        if self._proc and self._proc.poll() is None:
+            self._stop.set()
+            self._proc.terminate()
+            self._status = "stopped"
+            return "🛑 Stop signal sent"
+        return "No training process running"
+
+    def get_status(self) -> str:
+        icons = {"idle":"⚪ Idle","running":"🟢 Running","completed":"✅ Completed",
+                 "failed":"❌ Failed","stopped":"🟠 Stopped"}
+        return icons.get(self._status, self._status)
+
+
+# ─────────────────────────────────────────────────────────────
 #  Global Singletons
 # ─────────────────────────────────────────────────────────────
 
@@ -1251,7 +1729,8 @@ dataset_pipeline  = DatasetPipeline()
 modal_manager     = ModalManager()
 RUNTIME_ENV       = EnvironmentDetector.detect()
 CURRENT_CONFIG    = TrainingConfig()
-checkpoint_tester = CheckpointTester(modal_manager, hf_manager)  # ← new
+checkpoint_tester = CheckpointTester(modal_manager, hf_manager)
+colab_trainer     = ColabTrainer()   # ← new
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1404,17 +1883,100 @@ Upload in 🎬 Dataset tab → clips extracted + captions auto-generated.
 
             # ══ TAB 3: DATASET ══════════════════════════════════════════════════
             with gr.Tab("🎬 Dataset"):
-                gr.Markdown("### <span class='step-badge'>2</span> Upload & Process Videos")
-                with gr.Row():
-                    with gr.Column():
-                        video_upload  = gr.File(label="Upload Videos", file_types=[".mp4",".mov",".avi",".mkv",".webm"], file_count="multiple")
-                        style_caption = gr.Textbox(label="Style Caption / Trigger Word", placeholder="anime style, studio ghibli, cel-shaded")
-                        clip_duration = gr.Slider(1.0, 10.0, value=3.0, step=0.5, label="Clip Duration (sec)")
-                        fps_input     = gr.Slider(8, 30, value=16, step=1, label="FPS")
-                        process_btn   = gr.Button("⚡ Process Dataset", variant="primary")
-                    with gr.Column():
-                        dataset_status = gr.Textbox(label="Status", lines=10, interactive=False, elem_classes=["log-box"])
-                        dataset_stats  = gr.JSON(label="Stats")
+                gr.Markdown("### <span class='step-badge'>2</span> Build Your Training Dataset")
+                gr.Markdown(
+                    "Upload videos **and/or images**. Each upload **adds** to the dataset — "
+                    "previous uploads are kept. Use the Clear button only when starting fresh."
+                )
+
+                with gr.Tabs():
+
+                    # ── Sub-tab: Upload ──────────────────────────────────────
+                    with gr.Tab("📤 Upload Files"):
+                        with gr.Row():
+                            with gr.Column(scale=1):
+                                gr.Markdown("**🎥 Video Files** (MP4/MOV/AVI/MKV/WebM)")
+                                video_upload = gr.File(
+                                    label="Upload Videos (add more any time — won't erase existing)",
+                                    file_types=[".mp4",".mov",".avi",".mkv",".webm"],
+                                    file_count="multiple",
+                                )
+                                gr.Markdown("**🖼️ Image Files** (JPG/PNG/WebP)")
+                                image_upload = gr.File(
+                                    label="Upload Images (converted to 2s video clips for training)",
+                                    file_types=[".jpg",".jpeg",".png",".webp",".bmp"],
+                                    file_count="multiple",
+                                )
+                                style_caption = gr.Textbox(
+                                    label="Style Caption / Trigger Phrase",
+                                    placeholder="e.g. 'anime style, studio ghibli, cel-shaded'",
+                                    info="This phrase is prepended to every clip caption during training",
+                                )
+                                with gr.Row():
+                                    add_files_btn   = gr.Button("➕ Add to Dataset", variant="primary")
+                                    process_btn     = gr.Button("⚡ Process All → Clips", variant="primary")
+                                with gr.Row():
+                                    clear_ds_btn    = gr.Button("🗑️ Clear Entire Dataset", variant="secondary")
+                                    refresh_ds_btn  = gr.Button("🔄 Refresh Stats", variant="secondary")
+
+                            with gr.Column(scale=1):
+                                dataset_status = gr.Textbox(
+                                    label="Upload / Processing Log",
+                                    lines=14, interactive=False,
+                                    elem_classes=["log-box"]
+                                )
+                                dataset_stats = gr.JSON(label="Dataset Statistics")
+
+                        with gr.Row():
+                            clip_duration = gr.Slider(1.0, 10.0, value=3.0, step=0.5,
+                                                      label="Clip Duration (sec) — for video splitting")
+                            fps_input     = gr.Slider(8, 30, value=16, step=1,
+                                                      label="Target FPS")
+                            img_fps_input = gr.Slider(2, 16, value=4, step=1,
+                                                      label="Image→Clip FPS (lower = sharper)")
+
+                    # ── Sub-tab: Captions ────────────────────────────────────
+                    with gr.Tab("✏️ Edit Captions"):
+                        gr.Markdown(
+                            "Review and edit auto-generated captions. "
+                            "Good captions = better style adherence."
+                        )
+                        captions_view = gr.Textbox(
+                            label="captions.json (editable)",
+                            lines=20, interactive=True,
+                            placeholder="Process your dataset first to see captions here",
+                        )
+                        with gr.Row():
+                            load_caps_btn = gr.Button("📂 Load Captions", variant="secondary")
+                            save_caps_btn = gr.Button("💾 Save Captions", variant="primary")
+                        caps_status = gr.Textbox(label="Status", interactive=False)
+
+                    # ── Sub-tab: Drive Upload ────────────────────────────────
+                    with gr.Tab("☁️ Load from Drive / URL"):
+                        gr.Markdown("""
+**Already have files on Google Drive?**
+
+Mount Drive and point directly to your dataset folder:
+```python
+from google.colab import drive
+drive.mount('/content/drive')
+```
+Then set the path below.
+
+**Or load from a public URL:**
+Enter a direct link to a .zip of your videos.
+""")
+                        drive_path = gr.Textbox(
+                            label="Google Drive Dataset Folder Path",
+                            placeholder="/content/drive/MyDrive/my_style_videos/",
+                        )
+                        url_input  = gr.Textbox(
+                            label="Public ZIP URL (optional)",
+                            placeholder="https://example.com/dataset.zip",
+                        )
+                        load_drive_btn = gr.Button("📂 Load from Drive / URL", variant="primary")
+                        drive_status   = gr.Textbox(label="Status", lines=5, interactive=False,
+                                                    elem_classes=["log-box"])
 
             # ══ TAB 4: TRAINING CONFIG ════════════════════════════════════════
             with gr.Tab("🔧 Training Config"):
@@ -1530,7 +2092,218 @@ Upload in 🎬 Dataset tab → clips extracted + captions auto-generated.
                             gh_push_btn     = gr.Button("🐙 Push to GitHub", variant="secondary")
                         ckpt_status = gr.Textbox(label="Status", lines=4, interactive=False, elem_classes=["log-box"])
 
-            # ══ TAB 7.5: TEST CHECKPOINT ═════════════════════════════════════
+            # ══ TAB 5.5: COLAB TRAINING ══════════════════════════════════════
+            with gr.Tab("🧑‍💻 Colab T4 Training"):
+                gr.HTML(
+                    '<h3><span class="step-badge">C</span>'
+                    'Colab T4 GPU Training '
+                    '<span class="modal-badge" style="background:#10b981;">COLAB</span></h3>'
+                )
+                gr.Markdown(
+                    "Full guided training pipeline for **Google Colab T4 GPU**. "
+                    "Step-by-step — follow the cards in order. "
+                    "Checkpoints saved to **runtime + Google Drive + HuggingFace** automatically."
+                )
+
+                with gr.Tabs():
+
+                    # ── Card 1: Environment Check ────────────────────────────
+                    with gr.Tab("① Environment"):
+                        gr.Markdown("### 🔍 Step 1 — Check Your Colab Environment")
+                        gr.Markdown("""
+**Before you do anything, verify you have the right setup:**
+
+1. In Colab: **Runtime → Change runtime type → T4 GPU** ✅
+2. Click **Check Environment** below
+3. If any items are ❌ — click **Install All** to fix them
+4. For Google Drive: run this cell in your notebook first:
+   ```python
+   from google.colab import drive
+   drive.mount('/content/drive')
+   ```
+""")
+                        with gr.Row():
+                            check_env_btn   = gr.Button("🔍 Check Environment", variant="primary")
+                            install_colab_btn = gr.Button("📦 Install All ML Deps", variant="secondary")
+                        env_report = gr.Textbox(
+                            label="Environment Report",
+                            lines=22, interactive=False,
+                            elem_classes=["log-box"],
+                            value="Click 'Check Environment' to scan your Colab setup..."
+                        )
+                        install_colab_log = gr.Textbox(
+                            label="Install Log",
+                            lines=12, interactive=False,
+                            elem_classes=["log-box"],
+                            visible=False,
+                        )
+
+                    # ── Card 2: Dataset Check ────────────────────────────────
+                    with gr.Tab("② Dataset"):
+                        gr.Markdown("### 🎬 Step 2 — Prepare Your Dataset")
+                        gr.Markdown("""
+**Go to the 🎬 Dataset tab and:**
+1. Upload your style videos (MP4/MOV) **and/or** images (JPG/PNG)
+2. Type your style trigger phrase (e.g. `anime style, ghibli`)
+3. Click **➕ Add to Dataset** — repeat for more files (won't erase old ones)
+4. Click **⚡ Process All → Clips** to extract training clips
+5. Come back here to verify
+
+**Minimum dataset:** 10 clips (more = better style). Ideal: 30–100 clips.
+
+**Image dataset tip:** If you only have still images, we convert each to a 2-second
+looping video clip. This works well for texture/style learning.
+""")
+                        with gr.Row():
+                            ds_check_btn  = gr.Button("🔍 Check Dataset Status", variant="primary")
+                            ds_check_out  = gr.Textbox(label="Dataset Status", lines=8,
+                                                        interactive=False, elem_classes=["log-box"])
+
+                        gr.Markdown("**Checkpoint Storage Paths:**")
+                        with gr.Row():
+                            gr.Markdown(f"- **Runtime** (lost on disconnect): `{ColabTrainer.RUNTIME_CKPT_DIR}`")
+                        with gr.Row():
+                            gr.Markdown(f"- **Google Drive** (persistent): `{ColabTrainer.DRIVE_CKPT_DIR}`")
+                        with gr.Row():
+                            gr.Markdown("- **HuggingFace** (cloud): set your repo below")
+
+                    # ── Card 3: Config ────────────────────────────────────────
+                    with gr.Tab("③ Config"):
+                        gr.Markdown("### 🔧 Step 3 — Training Configuration (T4-Optimised)")
+                        gr.Markdown("""
+> **T4 Memory Budget (16GB VRAM):**
+> - LoRA r=8–16 ✅ | r=32 ⚠️ (OOM risk) | r>32 ❌
+> - Batch=1, Grad Accumulation=4–8
+> - 8-bit Adam saves ~4GB vs standard Adam
+> - Gradient checkpointing trades speed for memory (recommended)
+""")
+                        with gr.Row():
+                            with gr.Column():
+                                gr.Markdown("**LoRA (T4 safe defaults)**")
+                                ct_lora_r       = gr.Slider(4, 32,  value=16,   step=4,    label="LoRA Rank r (max 16 for T4)")
+                                ct_lora_alpha   = gr.Slider(8, 64,  value=32,   step=8,    label="LoRA Alpha (2x rank)")
+                                ct_lora_dropout = gr.Slider(0.0, 0.3, value=0.05, step=0.01, label="LoRA Dropout")
+                                gr.Markdown("**Optimizer**")
+                                ct_optimizer    = gr.Dropdown(
+                                    choices=["adamw_bnb_8bit","adamw_bf16","adamw_torch"],
+                                    value="adamw_bnb_8bit", label="Optimizer (8bit recommended for T4)"
+                                )
+                                ct_precision    = gr.Dropdown(
+                                    choices=["fp16","bf16","no"], value="fp16",
+                                    label="Mixed Precision (fp16 for T4, bf16 for A100)"
+                                )
+                            with gr.Column():
+                                gr.Markdown("**Schedule**")
+                                ct_lr           = gr.Number(value=1e-4, label="Learning Rate")
+                                ct_steps        = gr.Slider(100, 3000, value=500, step=100, label="Max Steps")
+                                ct_batch        = gr.Slider(1, 4, value=1, step=1, label="Batch Size (1 for T4)")
+                                ct_grad_accum   = gr.Slider(1, 16, value=4, step=1, label="Gradient Accumulation")
+                                ct_save_steps   = gr.Slider(50, 500, value=100, step=50, label="Save Every N Steps")
+                                ct_warmup       = gr.Slider(0, 200, value=50, step=10, label="Warmup Steps")
+                                gr.Markdown("**Memory (keep all ON for T4)**")
+                                ct_grad_ckpt    = gr.Checkbox(value=True, label="Gradient Checkpointing ✅")
+                                ct_xformers     = gr.Checkbox(value=True, label="xFormers Attention ✅")
+                                ct_cpu_offload  = gr.Checkbox(value=False, label="CPU Offload (slower but saves VRAM)")
+
+                        gr.Markdown("**Checkpoint Storage**")
+                        with gr.Row():
+                            ct_hf_token     = gr.Textbox(label="HF Write Token", type="password", placeholder="hf_...")
+                            ct_hf_repo      = gr.Textbox(label="HF Checkpoint Repo", placeholder="username/wan21-lora-checkpoints")
+                            ct_save_drive   = gr.Checkbox(value=True,  label="💾 Save to Google Drive")
+                            ct_save_hf      = gr.Checkbox(value=True,  label="☁️ Push to HuggingFace")
+
+                        with gr.Row():
+                            ct_save_cfg_btn = gr.Button("💾 Save T4 Config", variant="primary")
+                            ct_cfg_status   = gr.Textbox(label="Config Status", interactive=False, scale=3)
+
+                    # ── Card 4: Pre-flight ────────────────────────────────────
+                    with gr.Tab("④ Pre-flight"):
+                        gr.Markdown("### 🔍 Step 4 — Pre-Launch Checklist")
+                        gr.Markdown("""
+**Run this checklist before training. It will catch common issues:**
+- Missing ffmpeg → `!apt install ffmpeg -y`
+- Missing torch GPU → go to Runtime → Change runtime type → T4
+- Empty dataset → go to 🎬 Dataset tab and upload + process
+- No config saved → go to ③ Config and click Save
+""")
+                        ct_preflight_btn = gr.Button("🔍 Run Full Preflight Check", variant="primary")
+                        ct_preflight_out = gr.Textbox(
+                            label="Preflight Report",
+                            lines=18, interactive=False,
+                            elem_classes=["log-box"],
+                            value="Click 'Run Full Preflight Check' to validate everything..."
+                        )
+
+                    # ── Card 5: Train ─────────────────────────────────────────
+                    with gr.Tab("⑤ Train!"):
+                        gr.Markdown("### 🚀 Step 5 — Launch Training on Colab T4")
+                        gr.Markdown("""
+> **⚠️ Before clicking Start:**
+> - ✅ Environment check passed (Card ①)
+> - ✅ Dataset processed with clips (Card ②)
+> - ✅ Config saved (Card ③)
+> - ✅ Preflight passed (Card ④)
+
+**What happens automatically:**
+- Downloads WAN 2.1 T2V 1.3B weights (~5GB) if not cached
+- Injects LoRA adapters into the model
+- Trains on your video clips
+- Saves checkpoints every N steps to **runtime + Drive + HF**
+- Final checkpoint saved when done
+""")
+                        with gr.Row():
+                            ct_start_btn = gr.Button("🟢 Start T4 Training",  variant="primary",   scale=3)
+                            ct_stop_btn  = gr.Button("🔴 Stop Training",       variant="secondary", scale=1)
+
+                        ct_train_status = gr.Textbox(label="Training Status", interactive=False, lines=2)
+
+                        gr.Markdown("### 📡 Live Training Log")
+                        with gr.Row():
+                            ct_auto_refresh = gr.Checkbox(value=True, label="Auto-refresh (5s)")
+                            ct_refresh_btn  = gr.Button("🔄 Refresh Now", variant="secondary")
+
+                        ct_train_log = gr.Textbox(
+                            label="Live Training Log",
+                            lines=24, interactive=False,
+                            elem_classes=["modal-log"],
+                            value=(
+                                "Training log will stream here...\n\n"
+                                "  Follow steps ① → ⑤ in order for error-free training.\n\n"
+                                "  Common errors and fixes:\n"
+                                "  ❌ CUDA OOM → lower LoRA r or enable CPU offload\n"
+                                "  ❌ ffmpeg not found → click Install All in ① Environment\n"
+                                "  ❌ Dataset empty → upload + process in 🎬 Dataset tab\n"
+                                "  ❌ Token error → check HF token in ③ Config\n"
+                                "  ❌ Disconnected → checkpoints on Drive, resume next session\n"
+                            )
+                        )
+
+                    # ── Card 6: Checkpoints ───────────────────────────────────
+                    with gr.Tab("⑥ Checkpoints"):
+                        gr.Markdown("### 💾 Step 6 — Manage Your Checkpoints")
+                        gr.Markdown("""
+Checkpoints are saved in **three places** (if enabled):
+
+| Location | Path | Survives Disconnect? |
+|----------|------|----------------------|
+| 🖥️ Runtime | `outputs/styletuner_run/` | ❌ Lost when Colab disconnects |
+| 💾 Google Drive | `/content/drive/MyDrive/wan21_checkpoints/` | ✅ Always |
+| ☁️ HuggingFace | `your-username/wan21-lora-checkpoints` | ✅ Always |
+
+**Recommendation:** Always enable both Drive and HF saves to never lose progress.
+""")
+                        with gr.Row():
+                            ct_list_ckpts_btn   = gr.Button("🔍 List All Checkpoints", variant="primary")
+                            ct_sync_drive_btn   = gr.Button("💾 Sync Latest → Drive",  variant="secondary")
+                            ct_sync_hf_btn      = gr.Button("☁️ Push Latest → HF",     variant="secondary")
+
+                        ct_ckpt_table = gr.Textbox(
+                            label="Saved Checkpoints",
+                            lines=14, interactive=False,
+                            elem_classes=["log-box"],
+                            value="Click 'List All Checkpoints' to see what's saved..."
+                        )
+                        ct_ckpt_action_status = gr.Textbox(label="Action Status", interactive=False, lines=2)
             with gr.Tab("🧪 Test Checkpoint"):
                 gr.HTML(
                     '<h3><span class="step-badge">T</span>'
@@ -1783,34 +2556,6 @@ Upload in 🎬 Dataset tab → clips extracted + captions auto-generated.
             outputs=[apps_out, download_sh]
         )
 
-        # Dataset
-        def process_dataset(files, caption, duration, fps, progress=gr.Progress()):
-            if not files:
-                return "No files uploaded.", {}
-            paths = [f.name for f in files]
-            valid, errors = dataset_pipeline.validate_videos(paths)
-            log = [f"WARN {e}" for e in errors]
-            if not valid:
-                return "\n".join(log) + "\nNo valid videos.", {}
-            log.append(f"OK   {len(valid)} valid videos")
-            progress(0.1, "Extracting clips...")
-            clips = dataset_pipeline.extract_clips(
-                valid, clip_duration=duration, fps=int(fps),
-                progress_fn=lambda v, m: progress(0.1 + v * 0.7, m)
-            )
-            progress(0.85, "Generating captions...")
-            dataset_pipeline.auto_caption(clips, style_prompt=caption)
-            progress(1.0, "Done!")
-            stats = dataset_pipeline.get_stats()
-            log.append(f"OK   {stats['total_clips']} clips | {stats['total_captions']} captions")
-            return "\n".join(log), stats
-
-        process_btn.click(
-            process_dataset,
-            inputs=[video_upload, style_caption, clip_duration, fps_input],
-            outputs=[dataset_status, dataset_stats]
-        )
-
         # Save config
         def save_config(r, alpha, dropout, opt, mp, lr, steps, bs, ga, ss, ws,
                         gc, xf, fa, co, out_dir, seed, runtime):
@@ -2009,6 +2754,388 @@ Upload in 🎬 Dataset tab → clips extracted + captions auto-generated.
         gh_push_btn.click(
             lambda d: (gh_manager.push_checkpoint(d, f"Checkpoint @ {time.strftime('%Y-%m-%d %H:%M')}"), "Pushed to GitHub")[1],
             inputs=[ckpt_dir_input], outputs=[ckpt_status]
+        )
+
+        # ── Dataset Tab handlers ──────────────────────────────────────────────
+
+        def add_to_dataset(video_files, image_files, caption, progress=gr.Progress()):
+            """Add uploaded files to the persistent dataset (accumulative)."""
+            all_paths = []
+            if video_files:
+                all_paths.extend([f.name for f in video_files])
+            if image_files:
+                all_paths.extend([f.name for f in image_files])
+            if not all_paths:
+                return "⚠️ No files selected. Upload videos or images first.", \
+                       dataset_pipeline.get_stats()
+
+            progress(0.2, "Adding files to dataset...")
+            added_v, added_i, errors = dataset_pipeline.add_files(all_paths, caption)
+            stats = dataset_pipeline.get_stats()
+
+            lines = []
+            if added_v:
+                lines.append(f"✅ Added {len(added_v)} video(s)")
+            if added_i:
+                lines.append(f"✅ Added {len(added_i)} image(s)")
+            for e in errors:
+                lines.append(f"⚠️ {e}")
+            lines.append(f"\nDataset total: {stats['source_videos']} videos, "
+                         f"{stats['source_images']} images")
+            lines.append(f"Clips ready:  {stats['total_clips']} (process to update)")
+            progress(1.0, "Done!")
+            return "\n".join(lines), stats
+
+        add_files_btn.click(
+            add_to_dataset,
+            inputs=[video_upload, image_upload, style_caption],
+            outputs=[dataset_status, dataset_stats]
+        )
+
+        def process_all_to_clips(video_files, image_files, caption,
+                                  dur, fps, img_fps, progress=gr.Progress()):
+            """Extract clips from all source files."""
+            # First add any newly uploaded files
+            all_paths = []
+            if video_files:
+                all_paths.extend([f.name for f in video_files])
+            if image_files:
+                all_paths.extend([f.name for f in image_files])
+            if all_paths:
+                dataset_pipeline.add_files(all_paths, caption)
+
+            manifest  = dataset_pipeline._load_manifest()
+            videos    = manifest.get("videos", [])
+            images    = manifest.get("images", [])
+            log       = []
+
+            if not videos and not images:
+                return "❌ Dataset is empty. Add files first.", dataset_pipeline.get_stats()
+
+            all_clips = []
+            if videos:
+                progress(0.1, f"Extracting clips from {len(videos)} videos...")
+                clips = dataset_pipeline.extract_clips(
+                    videos, clip_duration=dur, fps=int(fps),
+                    progress_fn=lambda v, m: progress(0.1 + v * 0.4, m)
+                )
+                all_clips.extend(clips)
+                log.append(f"✅ {len(clips)} video clips extracted")
+
+            if images:
+                progress(0.6, f"Converting {len(images)} images → clips...")
+                img_clips = dataset_pipeline.images_to_video_clips(
+                    images, fps=int(img_fps),
+                    progress_fn=lambda v, m: progress(0.6 + v * 0.3, m)
+                )
+                all_clips.extend(img_clips)
+                log.append(f"✅ {len(img_clips)} image clips created")
+
+            progress(0.92, "Generating captions...")
+            dataset_pipeline.auto_caption(all_clips, style_prompt=caption)
+            stats = dataset_pipeline.get_stats()
+            log.append(f"\n📊 Total clips: {stats['total_clips']} | Captions: {stats['total_captions']}")
+            log.append(f"📁 Clips dir: {stats['clips_dir']}")
+            log.append("\n✅ Dataset ready for training!")
+            progress(1.0, "Done!")
+            return "\n".join(log), stats
+
+        process_btn.click(
+            process_all_to_clips,
+            inputs=[video_upload, image_upload, style_caption,
+                    clip_duration, fps_input, img_fps_input],
+            outputs=[dataset_status, dataset_stats]
+        )
+
+        refresh_ds_btn.click(
+            lambda: (dataset_pipeline.get_stats(), str(dataset_pipeline.get_stats())),
+            outputs=[dataset_stats, dataset_status]
+        )
+
+        def clear_dataset_fn():
+            dataset_pipeline.clear_dataset()
+            return "🗑️ Dataset cleared — all clips, images and captions removed.", {}
+
+        clear_ds_btn.click(clear_dataset_fn, outputs=[dataset_status, dataset_stats])
+
+        # Caption editor
+        def load_captions():
+            if dataset_pipeline.captions_file.exists():
+                with open(dataset_pipeline.captions_file) as f:
+                    return json.dumps(json.load(f), indent=2), "✅ Captions loaded"
+            return "{}", "⚠️ No captions file yet — process dataset first"
+
+        def save_captions(text):
+            try:
+                caps = json.loads(text)
+                with open(dataset_pipeline.captions_file, "w") as f:
+                    json.dump(caps, f, indent=2)
+                return f"✅ Saved {len(caps)} captions"
+            except Exception as e:
+                return f"❌ Invalid JSON: {e}"
+
+        load_caps_btn.click(load_captions, outputs=[captions_view, caps_status])
+        save_caps_btn.click(save_captions, inputs=[captions_view], outputs=[caps_status])
+
+        # Drive / URL loader
+        def load_from_drive_or_url(drive_path_val, url_val, progress=gr.Progress()):
+            log = []
+            all_files = []
+
+            if drive_path_val and drive_path_val.strip():
+                dp = Path(drive_path_val.strip())
+                if not dp.exists():
+                    return f"❌ Drive path not found: {dp}\nIs Drive mounted?"
+                for ext in [".mp4",".mov",".avi",".mkv",".webm",
+                            ".jpg",".jpeg",".png",".webp"]:
+                    all_files.extend([str(f) for f in dp.rglob(f"*{ext}")])
+                log.append(f"✅ Found {len(all_files)} files in {dp}")
+
+            if url_val and url_val.strip():
+                try:
+                    import urllib.request, zipfile, tempfile
+                    progress(0.1, "Downloading ZIP...")
+                    tmp = tempfile.mktemp(suffix=".zip")
+                    urllib.request.urlretrieve(url_val.strip(), tmp)
+                    extract_dir = Path("dataset/from_url")
+                    extract_dir.mkdir(parents=True, exist_ok=True)
+                    with zipfile.ZipFile(tmp, "r") as z:
+                        z.extractall(str(extract_dir))
+                    for ext in [".mp4",".mov",".avi",".mkv",".webm",
+                                ".jpg",".jpeg",".png",".webp"]:
+                        all_files.extend([str(f) for f in extract_dir.rglob(f"*{ext}")])
+                    log.append(f"✅ Downloaded + extracted {len(all_files)} files from URL")
+                except Exception as e:
+                    log.append(f"❌ URL load failed: {e}")
+
+            if all_files:
+                added_v, added_i, errors = dataset_pipeline.add_files(all_files)
+                log.append(f"✅ Added {len(added_v)} videos + {len(added_i)} images")
+                for e in errors[:5]:
+                    log.append(f"  ⚠️ {e}")
+            else:
+                log.append("⚠️ No files found to add")
+
+            return "\n".join(log)
+
+        load_drive_btn.click(
+            load_from_drive_or_url,
+            inputs=[drive_path, url_input],
+            outputs=[drive_status]
+        )
+
+        # ── Colab Training tab handlers ───────────────────────────────────────
+
+        # ① Environment check
+        check_env_btn.click(
+            lambda: colab_trainer.build_env_report(),
+            outputs=[env_report]
+        )
+
+        def install_colab_all(progress=gr.Progress()):
+            log = colab_trainer.install_colab_deps(
+                progress_fn=lambda v, m: progress(v, m)
+            )
+            return gr.update(visible=True, value=log), colab_trainer.build_env_report()
+
+        modal_install_btn.click(  # re-use existing; Colab has its own:
+            lambda: None, outputs=[]  # placeholder
+        )
+        install_colab_btn.click(
+            install_colab_all,
+            outputs=[install_colab_log, env_report]
+        )
+
+        # ② Dataset check
+        def check_dataset_for_colab():
+            stats = dataset_pipeline.get_stats()
+            lines = []
+            ready = stats["ready"]
+            lines.append(f"{'✅' if stats['total_clips']>0 else '❌'} "
+                         f"Clips: {stats['total_clips']} (need ≥10)")
+            lines.append(f"{'✅' if stats['total_captions']>0 else '❌'} "
+                         f"Captions: {stats['total_captions']}")
+            lines.append(f"  Source videos : {stats.get('source_videos',0)}")
+            lines.append(f"  Source images : {stats.get('source_images',0)}")
+            lines.append(f"  Clips dir     : {stats['clips_dir']}")
+            lines.append("")
+            if not ready:
+                lines.append("⚠️  Dataset not ready!")
+                lines.append("  → Go to 🎬 Dataset tab")
+                lines.append("  → Upload files → click Add → click Process")
+            else:
+                lines.append("✅ Dataset ready for training!")
+            return "\n".join(lines)
+
+        ds_check_btn.click(check_dataset_for_colab, outputs=[ds_check_out])
+
+        # ③ Save Colab config
+        def save_colab_config(r, alpha, dropout, opt, prec, lr, steps, bs, ga,
+                               ss, ws, gc, xf, co, hf_tok, hf_repo, s_drive, s_hf):
+            try:
+                CURRENT_CONFIG.lora.r                      = int(r)
+                CURRENT_CONFIG.lora.lora_alpha             = int(alpha)
+                CURRENT_CONFIG.lora.lora_dropout           = float(dropout)
+                CURRENT_CONFIG.optimizer                   = opt
+                CURRENT_CONFIG.mixed_precision             = prec
+                CURRENT_CONFIG.learning_rate               = float(lr)
+                CURRENT_CONFIG.max_train_steps             = int(steps)
+                CURRENT_CONFIG.batch_size                  = int(bs)
+                CURRENT_CONFIG.gradient_accumulation_steps = int(ga)
+                CURRENT_CONFIG.save_steps                  = int(ss)
+                CURRENT_CONFIG.warmup_steps                = int(ws)
+                CURRENT_CONFIG.gradient_checkpointing      = gc
+                CURRENT_CONFIG.xformers_attention          = xf
+                CURRENT_CONFIG.cpu_offload                 = co
+                CURRENT_CONFIG.hf_repo_id                  = hf_repo
+                CURRENT_CONFIG.push_to_hub                 = s_hf
+                CURRENT_CONFIG.runtime                     = "colab"
+                CURRENT_CONFIG.dataset_path                = str(dataset_pipeline.output_dir)
+                CURRENT_CONFIG.output_dir                  = ColabTrainer.RUNTIME_CKPT_DIR
+                if hf_tok:
+                    hf_manager.configure(hf_tok)
+                CURRENT_CONFIG.save("configs/training_config.json")
+                return "✅ T4 config saved → configs/training_config.json"
+            except Exception as e:
+                return f"❌ {e}"
+
+        ct_save_cfg_btn.click(
+            save_colab_config,
+            inputs=[ct_lora_r, ct_lora_alpha, ct_lora_dropout, ct_optimizer, ct_precision,
+                    ct_lr, ct_steps, ct_batch, ct_grad_accum, ct_save_steps, ct_warmup,
+                    ct_grad_ckpt, ct_xformers, ct_cpu_offload,
+                    ct_hf_token, ct_hf_repo, ct_save_drive, ct_save_hf],
+            outputs=[ct_cfg_status]
+        )
+
+        # ④ Preflight
+        def colab_preflight():
+            env   = colab_trainer.detect_colab_env()
+            stats = dataset_pipeline.get_stats()
+            cfg_ok = Path("configs/training_config.json").exists()
+            lines = []
+
+            lines.append("═══ GPU ═══")
+            lines.append(f"  {'✅' if env['gpu_available'] else '❌'} GPU: {env['gpu_name']} | {env['gpu_vram']}")
+            if not env["gpu_available"]:
+                lines.append("    FIX: Runtime → Change runtime type → T4 GPU")
+
+            lines.append("\n═══ Dependencies ═══")
+            all_deps_ok = True
+            for pkg in ["torch","peft","diffusers","bitsandbytes","accelerate"]:
+                ok_ = env.get(f"pkg_{pkg}", False)
+                lines.append(f"  {'✅' if ok_ else '❌'} {pkg}")
+                if not ok_:
+                    all_deps_ok = False
+            lines.append(f"  {'✅' if env['ffmpeg_ok'] else '❌'} ffmpeg")
+            if not all_deps_ok or not env["ffmpeg_ok"]:
+                lines.append("    FIX: Go to ① Environment → click Install All ML Deps")
+
+            lines.append("\n═══ Dataset ═══")
+            lines.append(f"  {'✅' if stats['total_clips']>=10 else '❌'} Clips: {stats['total_clips']} (need ≥10)")
+            lines.append(f"  {'✅' if stats['total_captions']>0 else '❌'} Captions: {stats['total_captions']}")
+            if not stats["ready"] or stats["total_clips"] < 10:
+                lines.append("    FIX: 🎬 Dataset tab → upload → add → process")
+
+            lines.append("\n═══ Config ═══")
+            lines.append(f"  {'✅' if cfg_ok else '❌'} Training config saved")
+            if not cfg_ok:
+                lines.append("    FIX: ③ Config → click Save T4 Config")
+
+            lines.append("\n═══ Storage ═══")
+            drive_ok = env["drive_mounted"]
+            lines.append(f"  {'✅' if drive_ok else '⚠️ '} Google Drive: {'mounted' if drive_ok else 'NOT mounted (optional but recommended)'}")
+            lines.append(f"  {'✅' if hf_manager._configured else '⚠️ '} HuggingFace: {'authenticated' if hf_manager._configured else 'not set (optional)'}")
+            if not drive_ok:
+                lines.append("    TIP: In Colab: from google.colab import drive; drive.mount('/content/drive')")
+
+            lines.append("\n═══ Script ═══")
+            script_ok = Path("src/train_wan21.py").exists()
+            lines.append(f"  {'✅' if script_ok else '❌'} train_wan21.py: {'found' if script_ok else 'NOT FOUND'}")
+            if not script_ok:
+                lines.append("    FIX: !git clone https://github.com/varunmulay-droid/betel-t2v.git .")
+
+            all_critical = env["gpu_available"] and stats["ready"] and cfg_ok and script_ok
+            lines.append("\n" + "═" * 40)
+            lines.append("🟢 ALL CLEAR — READY TO TRAIN!" if all_critical
+                         else "🔴 Fix the ❌ items above before training")
+            return "\n".join(lines)
+
+        ct_preflight_btn.click(colab_preflight, outputs=[ct_preflight_out])
+
+        # ⑤ Start / Stop training
+        def start_colab_training(hf_tok, hf_repo, s_drive, s_hf):
+            if not Path("configs/training_config.json").exists():
+                return "❌ Save config first (③ Config tab).", colab_trainer.get_log()
+            try:
+                with open("configs/training_config.json") as f:
+                    cfg = json.load(f)
+                if hf_tok and not hf_manager._configured:
+                    hf_manager.configure(hf_tok)
+                ok_, msg = colab_trainer.start_training(
+                    config=cfg,
+                    hf_token=hf_tok,
+                    hf_repo_id=hf_repo,
+                    save_to_drive=s_drive,
+                    save_to_hf=s_hf,
+                    hf_mgr=hf_manager,
+                )
+                return msg, colab_trainer.get_log()
+            except Exception as e:
+                DBG.exception("Colab train start", e)
+                return f"❌ {e}", ""
+
+        ct_start_btn.click(
+            start_colab_training,
+            inputs=[ct_hf_token, ct_hf_repo, ct_save_drive, ct_save_hf],
+            outputs=[ct_train_status, ct_train_log]
+        )
+        ct_stop_btn.click(
+            lambda: (colab_trainer.stop_training(), colab_trainer.get_log()),
+            outputs=[ct_train_status, ct_train_log]
+        )
+        ct_refresh_btn.click(
+            lambda: (colab_trainer.get_status(), colab_trainer.get_log()),
+            outputs=[ct_train_status, ct_train_log]
+        )
+
+        # ⑥ Checkpoint management
+        ct_list_ckpts_btn.click(
+            lambda: colab_trainer.build_checkpoint_table(),
+            outputs=[ct_ckpt_table]
+        )
+
+        def sync_to_drive():
+            ckpt_dir = CURRENT_CONFIG.output_dir
+            ok_, msg = colab_trainer.save_checkpoint_to_drive(ckpt_dir)
+            return msg
+
+        def sync_to_hf(hf_tok, hf_repo):
+            if hf_tok:
+                try:
+                    hf_manager.configure(hf_tok)
+                except Exception:
+                    pass
+            ckpt_dir = CURRENT_CONFIG.output_dir
+            ok_, msg = colab_trainer.save_checkpoint_to_hf(ckpt_dir, hf_repo, hf_manager)
+            return msg
+
+        ct_sync_drive_btn.click(sync_to_drive, outputs=[ct_ckpt_action_status])
+        ct_sync_hf_btn.click(
+            sync_to_hf,
+            inputs=[ct_hf_token, ct_hf_repo],
+            outputs=[ct_ckpt_action_status]
+        )
+
+        # Auto-refresh colab training log
+        timer2 = gr.Timer(value=5)
+        timer2.tick(
+            fn=lambda auto: (
+                (colab_trainer.get_status(), colab_trainer.get_log())
+                if auto else (gr.update(), gr.update())
+            ),
+            inputs=[ct_auto_refresh],
+            outputs=[ct_train_status, ct_train_log],
         )
 
         # ── Test Checkpoint handlers ──────────────────────────────────────────
